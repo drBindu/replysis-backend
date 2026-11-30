@@ -73,7 +73,11 @@ public class ResumeController {
     // ─── 0. Health Check (public — no auth needed) ────────────────────────────
     @GetMapping("/status")
     public ResponseEntity<Map<String, String>> getStatus() {
-        return ResponseEntity.ok(Map.of("status", "Live", "database", "Connected"));
+        // The apps ping this to keep their answer connection warm. X-Answer-Hold says this server holds an answer asked
+        // early until the app says go (InterviewController.HOLD_MAX_MS); an app asks early only when it has seen it.
+        return ResponseEntity.ok()
+                .header("X-Answer-Hold", "1")
+                .body(Map.of("status", "Live", "database", "Connected"));
     }
 
     // ─── 1. Missing Skills Analysis ────────────────────────────────────────────

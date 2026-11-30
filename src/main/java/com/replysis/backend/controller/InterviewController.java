@@ -464,6 +464,12 @@ public class InterviewController {
                     .body(out -> { out.write(NO_ANSWERS_LEFT_EVENT); out.flush(); });
         }
 
+        // Asked early by the app: made now, held until POST /ask/go (see HOLD_MAX_MS). Signed-in people only, because a
+        // guest's free answers are counted per address per day and an early request that is never confirmed would use one.
+        String holdId = request.getHeader("X-Answer-Hold");
+        final java.util.concurrent.CompletableFuture<Boolean> goAhead =
+                !identity.isGuest() && validHoldId(holdId) ? holdAnswer(identityKey(identity) + "|" + holdId) : null;
+
         long chargeStart = System.currentTimeMillis();
         java.util.concurrent.CompletableFuture<Boolean> chargeTask =
                 java.util.concurrent.CompletableFuture.supplyAsync(com.replysis.backend.security.AppInfo.carriedTo(() ->
@@ -478,7 +484,7 @@ public class InterviewController {
         final String companionQuestion = question;
         StreamingResponseBody stream = rawOut -> {
             final com.replysis.backend.service.CompanionHub.Relay outputStream = companion.relay(identity.uid(),
-                    companionApp == null ? null : companionApp.platform(), companionQuestion, "voice", rawOut);
+                    companionApp == null ? null : companionApp.platform(), companionQuestion, "voice", rawOut, goAhead != null);
             boolean providerAccepted = false;
             boolean answerDelivered = false;
             // Whether credits were actually taken.
@@ -615,7 +621,7 @@ public class InterviewController {
                 // Doing this here rather than in the app means it costs one
                 // credit instead of two, and it covers the builds already
                 // installed, which cannot retry and were showing the apology.
-                answerDelivered = streamUnlessRefused(response, outputStream, answerTokens);
+                answerDelivered = streamUnlessRefused(response, outputStream, answerTokens, null, goAhead);
 
                 if (!answerDelivered) {
                     System.out.println("[AI] Model declined; asking again in plainer words.");
@@ -624,7 +630,7 @@ public class InterviewController {
                             ? callAiProvider(fallbackEndpoint, fallbackApiKey, fallbackModel, plain)
                             : callAiProvider(endpoint, apiKey, model, plain);
                     if (retry.statusCode() == 200)
-                        answerDelivered = streamUnlessRefused(retry, outputStream, answerTokens);
+                        answerDelivered = streamUnlessRefused(retry, outputStream, answerTokens, null, goAhead);
                     else
                         try { retry.body().close(); } catch (Exception ignored) { /* already closed */ }
                     // Still nothing: the other model, in plain words, before giving up and refunding.
@@ -635,11 +641,16 @@ public class InterviewController {
                                 ? callAiProvider(endpoint, apiKey, model, plain)
                                 : callAiProvider(fallbackEndpoint, fallbackApiKey, fallbackModel, plain);
                         if (other.statusCode() == 200)
-                            answerDelivered = streamUnlessRefused(other, outputStream, answerTokens);
+                            answerDelivered = streamUnlessRefused(other, outputStream, answerTokens, null, goAhead);
                         else
                             try { other.body().close(); } catch (Exception ignored) { /* already closed */ }
                     }
                 }
+            } catch (NoGoAhead notConfirmed) {
+                // Asked early and never confirmed: the speaker carried on, or the app sent the question differently. Nothing
+                // was written. Refunded below as undelivered, and not counted as a failing answer.
+                clientLeft[0] = true;
+                System.out.println("[EARLY] held answer not confirmed; nothing sent, charge returned.");
             } catch (Exception e) {
                 clientLeft[0] = clientLeft(e);
                 System.err.println("Stream error: " + e.getMessage());
@@ -648,6 +659,7 @@ public class InterviewController {
                     outputStream.flush();
                 } catch (Exception ignored) {}
             } finally {
+                if (goAhead != null) goAhead.complete(false);   // a go that arrives later finds nothing to release
                 outputStream.finish();   // the phone's copy of this answer is complete
                 // What this answer actually cost, recorded against the charge.
                 // A retry streams into the same slots, so the figure stored is
@@ -679,9 +691,25 @@ public class InterviewController {
             }
         };
 
-        return ResponseEntity.ok()
-                .contentType(MediaType.TEXT_EVENT_STREAM)
-                .body(stream);
+        var reply = ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM);
+        if (goAhead != null) reply.header("X-Answer-Held", "1");   // this server honoured the hold
+        return reply.body(stream);
+    }
+
+    // ── POST /api/v1/interview/ask/go ────────────────────────────────────────
+    // The app confirms a question it asked early (X-Answer-Hold): its held answer is sent at once. 204 when there was
+    // one to release; 404 when there was not (already given up, already sent, or another person's id).
+    @PostMapping("/ask/go")
+    public ResponseEntity<Void> goAhead(
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestHeader(value = "X-Device-Id", required = false) String deviceId,
+            @RequestHeader(value = "X-Answer-Hold", required = false) String holdId) {
+        RequestIdentity identity = identityResolver.resolve(authHeader, deviceId);
+        if (identity == null) return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        if (identity.isGuest() || !validHoldId(holdId)) return ResponseEntity.badRequest().build();
+        return releaseHeldAnswer(identityKey(identity) + "|" + holdId)
+                ? ResponseEntity.noContent().build()
+                : ResponseEntity.notFound().build();
     }
 
     // ── POST /api/v1/interview/analyze-screen ────────────────────────────────
@@ -1727,6 +1755,63 @@ public class InterviewController {
                                         java.io.OutputStream outputStream,
                                         long[] tokensOut,
                                         boolean[] nothingAskedOut) throws Exception {
+        return streamUnlessRefused(response, outputStream, tokensOut, nothingAskedOut, null);
+    }
+
+    // ── Asking early: an answer held until the app says go (2026-11-29) ──────────
+    //
+    // The Windows app sends the question at the speech service's FIRST "they have stopped" signal, about a quarter
+    // of a second before it is sure, so the model works while the app is still confirming. Such a request carries
+    // X-Answer-Hold with an id of the app's choosing. Its answer is made and held here, with nothing written, until
+    // POST /ask/go arrives with the same id; then it is sent at once. If the speaker carried on, the app never says go,
+    // the hold runs out, and the up-front charge is refunded as undelivered.
+    //
+    // Why held here and not just cancelled by the app: a cancelled connection is only noticed when a write fails,
+    // and writes into a connection the app has already closed can succeed for a round trip. At this model's speed
+    // that is enough for the 120 characters that count an interrupted answer as delivered, so the person would have
+    // paid for an answer they never saw, and again for the real one.
+    public static final long HOLD_MAX_MS = 3_000;
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Boolean>> HELD_ANSWERS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Thrown when a held answer's go-ahead never came: the question changed or the app went away. */
+    static final class NoGoAhead extends RuntimeException {
+        NoGoAhead() { super("held answer was not confirmed", null, false, false); }
+    }
+
+    public static boolean validHoldId(String id) {
+        return id != null && id.length() >= 16 && id.length() <= 64 && id.chars().allMatch(c ->
+                (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-');
+    }
+
+    /** Registers a held answer; it says no by itself after HOLD_MAX_MS. */
+    static java.util.concurrent.CompletableFuture<Boolean> holdAnswer(String key) {
+        if (HELD_ANSWERS.size() > 20_000) HELD_ANSWERS.clear();   // bounded memory; a cleared hold just runs out
+        var gate = new java.util.concurrent.CompletableFuture<Boolean>();
+        gate.completeOnTimeout(false, HOLD_MAX_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        HELD_ANSWERS.put(key, gate);
+        gate.whenComplete((ok, err) -> HELD_ANSWERS.remove(key, gate));
+        return gate;
+    }
+
+    /** Lets a held answer go. False when there is none (already sent, given up, or never asked). */
+    static boolean releaseHeldAnswer(String key) {
+        var gate = HELD_ANSWERS.get(key);
+        return gate != null && gate.complete(true);
+    }
+
+    private static void awaitGoAhead(java.util.concurrent.CompletableFuture<Boolean> goAhead) {
+        Boolean ok;
+        try { ok = goAhead.get(HOLD_MAX_MS + 500, java.util.concurrent.TimeUnit.MILLISECONDS); }
+        catch (Exception e) { ok = false; }
+        if (!Boolean.TRUE.equals(ok)) throw new NoGoAhead();
+    }
+
+    private boolean streamUnlessRefused(HttpResponse<java.io.InputStream> response,
+                                        java.io.OutputStream outputStream,
+                                        long[] tokensOut,
+                                        boolean[] nothingAskedOut,
+                                        java.util.concurrent.CompletableFuture<Boolean> goAhead) throws Exception {
         StringBuilder opening = new StringBuilder();
         List<String> held = new java.util.ArrayList<>();
         boolean released = false, delivered = false;
@@ -1774,6 +1859,10 @@ public class InterviewController {
                 if (nothingAskedOut != null && nothingAskedOut.length > 0 && opensWithNothingAsked(opening.toString()))
                     nothingAskedOut[0] = true;
 
+                // Held: keep reading the model into memory until the app says go, then send it all at once.
+                if (goAhead != null && !goAhead.isDone()) continue;
+                if (goAhead != null && !Boolean.TRUE.equals(goAhead.getNow(false))) throw new NoGoAhead();
+
                 released = true;
                 for (String h : held) outputStream.write((h + "\n\n").getBytes());
                 outputStream.flush();
@@ -1802,6 +1891,8 @@ public class InterviewController {
             if (!delivered) return false;
             if (nothingAskedOut != null && nothingAskedOut.length > 0 && opensWithNothingAsked(opening.toString()))
                 nothingAskedOut[0] = true;
+            // The whole answer is ready and still held: wait for the go-ahead before a byte of it leaves.
+            if (goAhead != null) awaitGoAhead(goAhead);
             for (String h : held) outputStream.write((h + "\n\n").getBytes());
             outputStream.flush();
             markFirstWords(tokensOut);

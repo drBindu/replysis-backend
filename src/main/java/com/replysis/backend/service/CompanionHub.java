@@ -138,29 +138,50 @@ public class CompanionHub {
      * unchanged for a guest or for the phone app itself (its own answers are already on its screen).
      */
     public Relay relay(String uid, String platform, String question, String source, OutputStream out) {
-        if (uid == null || "android".equals(platform) || "ios".equals(platform)) return new Relay(null, null, out);
-        Account a = accounts.computeIfAbsent(uid, k -> new Account());
-        Turn t = new Turn(ids.incrementAndGet(), question == null ? "" : question, source);
-        synchronized (a) {
-            a.turns.addLast(t);
-            while (a.turns.size() > KEEP_TURNS) a.turns.removeFirst();
-            a.lastAt = System.currentTimeMillis();
-        }
-        broadcast(a, Map.of("t", "q", "id", t.id, "q", t.question, "src", source, "at", t.at));
-        return new Relay(a, t, out);
+        return relay(uid, platform, question, source, out, false);
+    }
+
+    /**
+     * @param deferred the question appears on the other screens only when the first byte of its answer is written. For an
+     *                 answer asked early and held until the app confirms the question (InterviewController, X-Answer-Hold):
+     *                 one that is never confirmed writes nothing, so the phone never shows a question that was not asked.
+     */
+    public Relay relay(String uid, String platform, String question, String source, OutputStream out, boolean deferred) {
+        if (uid == null || "android".equals(platform) || "ios".equals(platform)) return new Relay(null, null, null, out);
+        Relay r = new Relay(uid, question == null ? "" : question, source, out);
+        if (!deferred) r.open();
+        return r;
     }
 
     /** The answer stream with the copy attached. finish() marks the turn complete; safe to call more than once. */
     public final class Relay extends OutputStream {
-        private final Account account;
-        private final Turn turn;
+        private Account account;
+        private Turn turn;
+        private final String uid, question, source;
         private final OutputStream out;
         private final ByteArrayOutputStream line = new ByteArrayOutputStream();
 
-        Relay(Account account, Turn turn, OutputStream out) { this.account = account; this.turn = turn; this.out = out; }
+        Relay(String uid, String question, String source, OutputStream out) {
+            this.uid = uid; this.question = question; this.source = source; this.out = out;
+        }
 
-        @Override public void write(int b) throws IOException { out.write(b); copy(new byte[] { (byte) b }, 0, 1); }
-        @Override public void write(byte[] b, int off, int len) throws IOException { out.write(b, off, len); copy(b, off, len); }
+        /** Shows the question on the other screens. Once; a guest or the phone app itself has nothing to open. */
+        void open() {
+            if (uid == null || turn != null) return;
+            Account a = accounts.computeIfAbsent(uid, k -> new Account());
+            Turn t = new Turn(ids.incrementAndGet(), question, source);
+            synchronized (a) {
+                a.turns.addLast(t);
+                while (a.turns.size() > KEEP_TURNS) a.turns.removeFirst();
+                a.lastAt = System.currentTimeMillis();
+            }
+            account = a;
+            turn = t;
+            broadcast(a, Map.of("t", "q", "id", t.id, "q", t.question, "src", source, "at", t.at));
+        }
+
+        @Override public void write(int b) throws IOException { open(); out.write(b); copy(new byte[] { (byte) b }, 0, 1); }
+        @Override public void write(byte[] b, int off, int len) throws IOException { open(); out.write(b, off, len); copy(b, off, len); }
         @Override public void flush() throws IOException { out.flush(); }
 
         private void copy(byte[] b, int off, int len) {
