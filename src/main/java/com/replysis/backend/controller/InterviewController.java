@@ -1201,44 +1201,13 @@ public class InterviewController {
                         + " screenReadNull=" + (screenRead == null)
                         + " noCodingProblem=" + noCodingProblem);
 
-                // The constraints are not on screen, so the problem continues
-                // below it — say so instead of solving a problem half of which
-                // has not been read.
-                //
-                // This is decided here rather than asked of the coding model,
-                // because asking was measured at roughly half right: given the
-                // identical cut-off screen twice, it said "let me scroll" once
-                // and confidently wrote a full solution the other time. That is
-                // the same failure as the signature bug below — a model asked to
-                // apply a rule applies it sometimes — and the same answer works:
-                // stage one reports a concrete observation ("CONSTRAINTS: not
-                // visible", which it can simply see) and the decision is made in
-                // code, where it happens every time or never.
-                //
-                // Worth being clear about why this matters at all, since the
-                // model will nearly always recognise the problem and produce a
-                // plausible solution anyway: the hidden part is exactly where
-                // an interviewer's version differs from the famous one — a bound
-                // that rules out the obvious approach, a follow-up demanding
-                // O(1) space. A confident answer to the wrong problem is worse
-                // than a three-second pause to scroll.
-                if (screenRead != null && !noCodingProblem
-                        && screenRead.toLowerCase(java.util.Locale.ROOT)
-                                     .contains("constraints: not visible")) {
-                    System.out.println("[SCREEN_PATH] constraints off-screen — asking to scroll");
-                    String ask = "SAY THIS\nLet me scroll down and read the constraints "
-                               + "before I answer.\n\nNEED\nThe constraints section.";
-                    var scrollChunk = Map.of("choices",
-                            List.of(Map.of("delta", Map.of("content", ask))));
-                    outputStream.write(("data: " + mapper.writeValueAsString(scrollChunk) + "\n\n")
-                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    outputStream.write("data: [DONE]\n\n"
-                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    outputStream.flush();
-                    providerAccepted = true;
-                    answerDelivered = true;
-                    return;
-                }
+                // When the constraints are not on screen the answer still comes at once, with the usual bounds
+                // assumed out loud (see constraintsNote). This used to stop and send a canned "Let me scroll down
+                // and read the constraints" instead, decided in code from stage one's "CONSTRAINTS: not visible".
+                // Tested on eleven real interview screens on 2026-12-01 it fired on four, and none of the four has a
+                // constraints section at all (a bug in an editor, a SQL task, a CoderPad pad, a small dark editor):
+                // the candidate got no answer, was told to scroll a page with nothing below, and the line was
+                // charged as an answer. A candidate who cannot see the bounds says what they assume and answers.
 
                 if (screenRead != null && !screenRead.isBlank() && !noCodingProblem) {
                     // Stage two writes the answer from stage one's TEXT description
@@ -2947,8 +2916,11 @@ public class InterviewController {
      * prompt — there is no real "question" on this path, only "look at the
      * screen", and that is exactly what it says now.
      */
-    private static String actuallyAsked(String originalPrompt) {
+    static String actuallyAsked(String originalPrompt) {
         if (originalPrompt == null) return "Analyze what is on the screen.";
+        // The Windows app ends its lines with \r\n. Looking for "\n\nAnswer in this shape" never matched that, so the
+        // whole prompt, every instruction and example in it, was passed on as "the interviewer just asked".
+        originalPrompt = originalPrompt.replace("\r\n", "\n").replace('\r', '\n');
         int marker = originalPrompt.indexOf("THE QUESTION:");
         if (marker < 0) return "Analyze what is on the screen.";
         String tail = originalPrompt.substring(marker + "THE QUESTION:".length());
@@ -3024,7 +2996,20 @@ public class InterviewController {
                 Map.of("role", "system", "content", system),
                 Map.of("role", "user", "content",
                         "What is on the screen:\n\n" + screenRead
+                        + constraintsNote(screenRead)
                         + "\n\nWhat they asked:\n" + actuallyAsked(originalPrompt)));
+    }
+
+    /**
+     * What to do when the screen shows no constraints: assume the usual ones and say so in a few words, the way a
+     * candidate would ("assuming n is up to about ten to the five"), then answer. Empty when the bounds were read.
+     */
+    static String constraintsNote(String screenRead) {
+        if (screenRead == null) return "";
+        if (!screenRead.toLowerCase(java.util.Locale.ROOT).contains("constraints: not visible")) return "";
+        return "\n\nNo constraints are shown on this screen. Never ask to scroll or to see them. If the approach depends "
+             + "on input size, assume the usual bounds for a task like this and name that assumption in a few words "
+             + "inside SAY THIS. Answer in full.";
     }
 
     /** Carries the provider's own headers, so the wait can be reported honestly. */
