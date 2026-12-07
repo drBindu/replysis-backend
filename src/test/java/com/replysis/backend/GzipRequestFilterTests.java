@@ -77,7 +77,37 @@ class GzipRequestFilterTests {
             r.addHeader("Content-Encoding", encoding);
             r.addHeader("Content-Length", String.valueOf(body.length));
         }
+        r.addHeader("Authorization", "Bearer test-token");
         return r;
+    }
+
+    // Security audit 2026-12-07: decompressing ran before anyone was signed in, 8 MB per request.
+    @Test
+    void aCompressedBodyFromSomeoneWhoDoesNotSayWhoTheyAreIsRefused() throws Exception {
+        var request = post(gzip("{\"question\":\"x\"}".getBytes(StandardCharsets.UTF_8)), "gzip");
+        request.removeHeader("Authorization");
+        var response = new MockHttpServletResponse();
+        var seen = run(request, response);
+        assertFalse(seen.reached);
+        assertEquals(401, response.getStatus());
+    }
+
+    @Test
+    void aGuestDeviceMaySendACompressedBody() throws Exception {
+        String json = "{\"question\":\"x\"}";
+        var request = post(gzip(json.getBytes(StandardCharsets.UTF_8)), "gzip");
+        request.removeHeader("Authorization");
+        request.addHeader("X-Device-Id", "4C4C4544-0042-3510-8051-B4C04F4D4E32");
+        assertEquals(json, run(request, new MockHttpServletResponse()).body);
+    }
+
+    @Test
+    void onlyScreenReadsMayExpandPastOneMegabyte() throws Exception {
+        byte[] twoMb = gzip(new byte[2 * 1024 * 1024]);
+        assertNotNull(run(post(twoMb, "gzip"), new MockHttpServletResponse()).readFailure, "an answer request stops at 1 MB");
+        var screen = post(twoMb, "gzip");
+        screen.setRequestURI("/api/v1/interview/analyze-screen");
+        assertNull(run(screen, new MockHttpServletResponse()).readFailure, "a screen read keeps its 8 MB");
     }
 
     @Test

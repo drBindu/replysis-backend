@@ -1874,9 +1874,11 @@ public class InterviewController {
     }
 
     /** Longest read still treated as "nothing on the screen to answer" (the real ones are a short sentence). */
-    static final int NOTHING_ASKED_MAX_CHARS = 300;
+    // Security audit 2026-12-07: a prompt that asked for "NOTHING ASKED" then a 280 character answer got that answer
+    // free, 60 times an hour. The real reply is the marker and one short line (ScreenAnalyzer prompt), well under 200.
+    static final int NOTHING_ASKED_MAX_CHARS = 200;
     /** Free "nothing asked" reads per person per hour; more than any real session makes, far fewer than a loop. */
-    static final int NOTHING_ASKED_FREE_PER_HOUR = 60;
+    static final int NOTHING_ASKED_FREE_PER_HOUR = 30;
     private static final java.util.concurrent.ConcurrentHashMap<String, long[]> NOTHING_ASKED_COUNTS =
             new java.util.concurrent.ConcurrentHashMap<>();
 

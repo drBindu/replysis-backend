@@ -46,6 +46,24 @@ public class GzipRequestFilter extends OncePerRequestFilter {
     /** Well above the largest request a client legitimately sends, well below anything harmful. */
     static final long MAX_DECOMPRESSED_BYTES = 8L * 1024 * 1024;
 
+    /**
+     * Everything that is not a screen read: an answer request is 19 to 23 KB. Security audit 2026-12-07: every request
+     * could expand to 8 MB before anyone was signed in, so a few hundred small bodies at once could fill the memory.
+     */
+    static final long MAX_DECOMPRESSED_TEXT_BYTES = 1024L * 1024;
+
+    static long limitFor(String path) {
+        return path != null && (path.endsWith("/analyze-screen") || path.endsWith("/screen-cache"))
+                ? MAX_DECOMPRESSED_BYTES : MAX_DECOMPRESSED_TEXT_BYTES;
+    }
+
+    /** Only a caller that says who it is (signed in, or a guest device) may make the server decompress anything. */
+    static boolean identifies(HttpServletRequest request) {
+        String auth = request.getHeader("Authorization");
+        String device = request.getHeader("X-Device-Id");
+        return (auth != null && auth.startsWith("Bearer ")) || (device != null && !device.isBlank());
+    }
+
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String encoding = request.getHeader("Content-Encoding");
@@ -55,6 +73,10 @@ public class GzipRequestFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
+        if (!identifies(request)) {
+            response.sendError(HttpServletResponse.SC_UNAUTHORIZED);
+            return;
+        }
         GZIPInputStream unzipped;
         try {
             unzipped = new GZIPInputStream(request.getInputStream());
@@ -63,7 +85,7 @@ public class GzipRequestFilter extends OncePerRequestFilter {
             response.sendError(HttpServletResponse.SC_BAD_REQUEST);
             return;
         }
-        chain.doFilter(new Unzipped(request, new Capped(unzipped, MAX_DECOMPRESSED_BYTES)), response);
+        chain.doFilter(new Unzipped(request, new Capped(unzipped, limitFor(request.getRequestURI()))), response);
     }
 
     /** Reads at most a fixed number of bytes, then fails, so a small file cannot expand without limit. */
