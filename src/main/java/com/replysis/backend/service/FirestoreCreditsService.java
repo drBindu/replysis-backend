@@ -237,7 +237,11 @@ public class FirestoreCreditsService {
 
                 // Bought interview minutes (India, Rs 5 a minute) are spent first; only what is left over
                 // counts toward the monthly guard, so paid minutes never eat a plan's allowance.
-                long[] split = spendMinutes(live ? readLong(snap, "minutesBalance") : 0, add);
+                // A live report only charges the part of its time that answers have not already charged.
+                long[] uncovered = live
+                        ? minutesForReport(readLong(snap, MINUTES_THROUGH_FIELD), System.currentTimeMillis(), add)
+                        : new long[] { add, readLong(snap, MINUTES_THROUGH_FIELD) };
+                long[] split = spendMinutes(live ? readLong(snap, "minutesBalance") : 0, uncovered[0]);
                 if (!live) split[0] = Math.max(0, readLong(snap, "minutesBalance"));
                 long balance = split[0];
                 used += split[1];
@@ -251,6 +255,7 @@ public class FirestoreCreditsService {
                 if (add > 0) {
                     listened.put("minutesBalance", balance);
                     listened.put("lastListeningAt", FieldValue.serverTimestamp());
+                    if (live) listened.put(MINUTES_THROUGH_FIELD, uncovered[1]);
                 }
                 if (period != null) listened.put(AUDIO_PERIOD_FIELD, period);
                 tx.update(ref, listened);
@@ -341,6 +346,43 @@ public class FirestoreCreditsService {
         return new long[] { balance - fromBalance, add - fromBalance };
     }
 
+    /**
+     * Bought minutes are charged by the server, not only by the app's reports (security audit, 2026-12-07). Before,
+     * the balance only went down when the app reported listening, so an app that never reported, or reported every
+     * session as a mock, got answers free for ever from the smallest pack.
+     *
+     * One timeline per account, MINUTES_THROUGH_FIELD: the moment the bought minutes are paid up to. An answer
+     * charges the whole minutes from there to now; a report charges only the part of its time the timeline has not
+     * already covered, so the same minute is never charged twice. A pause longer than MINUTES_SESSION_GAP_MS is a new
+     * session, which starts with one minute.
+     */
+    static final String MINUTES_THROUGH_FIELD = "minutesChargedThrough";
+    static final long MINUTES_SESSION_GAP_MS = 10 * 60_000L;
+
+    /** For an answer at now: {minutes to charge, new charged-through}. */
+    static long[] minutesForAnswer(long chargedThrough, long now) {
+        if (chargedThrough <= 0 || now - chargedThrough > MINUTES_SESSION_GAP_MS) {
+            return new long[] { 1, now + 60_000L };
+        }
+        if (now <= chargedThrough) return new long[] { 0, chargedThrough };
+        long minutes = (now - chargedThrough + 59_999L) / 60_000L;
+        return new long[] { minutes, chargedThrough + minutes * 60_000L };
+    }
+
+    /**
+     * For a report of add minutes ending at now: {minutes not yet charged, new charged-through}. The report covers
+     * now minus add minutes up to now; whatever of it lies before chargedThrough was already paid by answers.
+     */
+    static long[] minutesForReport(long chargedThrough, long now, long add) {
+        add = Math.max(0, add);
+        if (add == 0) return new long[] { 0, chargedThrough };
+        long start = now - add * 60_000L;
+        long from = Math.max(start, chargedThrough);
+        if (from >= now) return new long[] { 0, chargedThrough };
+        long minutes = Math.min(add, (now - from + 59_999L) / 60_000L);
+        return new long[] { minutes, Math.max(chargedThrough, now) };
+    }
+
     public static class AudioUsage {
         public final int usedMinutes;
         public final int allowanceMinutes;
@@ -379,8 +421,16 @@ public class FirestoreCreditsService {
                     // new person was told "No credits remaining" with their five answers sitting unused
                     // (2026-10-01). The caller is a verified account, so the record is made here, exactly
                     // as the website would have made it; the website then only updates it.
-                    tx.create(ref, newAccountFields(uid));
+                    tx.create(ref, newAccountFields(uid, isEmailVerified(uid)));
                     return new UserCredits(FREE_TRIAL_CREDITS, "free", false);
+                }
+
+                // An email sign-up waits on Free until its address is proved, then starts the trial here or on the
+                // website, whichever sees it first.
+                if (TRIAL_PENDING.equals(snap.getString("planSource")) && isEmailVerified(uid)) {
+                    Map<String, Object> trial = trialFields();
+                    tx.update(ref, trial);
+                    return new UserCredits(TRIAL_CREDITS, "pro", false, safeInt(readLong(snap, "minutesBalance")));
                 }
 
                 String plan = normalizePlan(snap.getString("plan"));
@@ -463,8 +513,20 @@ public class FirestoreCreditsService {
                 email.set(snap.getString("email"));
                 String plan = normalizePlan(snap.getString("plan"));
                 if (isUnlimitedPlan(plan)) { charged.set(false); return true; }
-                // Bought interview minutes pay for the time, so answers inside it are not charged credits.
-                if (minutesCover(context) && readLong(snap, "minutesBalance") > 0) { charged.set(false); return true; }
+                // Bought interview minutes pay for the time, so answers inside it are not charged credits. The minutes
+                // since the last charge come off the balance here, whatever the app reports.
+                long minutesBalance = readLong(snap, "minutesBalance");
+                if (minutesCover(context) && minutesBalance > 0) {
+                    long[] due = minutesForAnswer(readLong(snap, MINUTES_THROUGH_FIELD), System.currentTimeMillis());
+                    if (due[0] > 0) {
+                        tx.update(ref, Map.of(
+                                "minutesBalance", Math.max(0, minutesBalance - due[0]),
+                                MINUTES_THROUGH_FIELD, due[1],
+                                "lastListeningAt", FieldValue.serverTimestamp()));
+                    }
+                    charged.set(false);
+                    return true;
+                }
                 long credits = readCredits(snap);
                 long creditsUsed = readLong(snap, "creditsUsed");
                 Instant resetAt = readResetDate(snap);
@@ -911,20 +973,28 @@ public class FirestoreCreditsService {
      * the other only updates it, so the email and display name are filled in by the website afterwards.
      */
     static Map<String, Object> newAccountFields(String uid) {
-        // The 1 day Pro trial every new account starts on (owner, 2026-11-02, was 3 days), the same numbers as the website's
-        // productFacts TRIAL_*. PassExpiryService moves it to Free at passExpiresAt; the refill date sits a day later.
-        Instant trialEnd = Instant.now().plus(TRIAL_DAYS, ChronoUnit.DAYS);
+        return newAccountFields(uid, true);
+    }
+
+    /**
+     * Security audit 2026-12-07: an email sign-up whose address is not proved yet starts on Free ("trial-pending") and
+     * gets the trial once verified, the same as the website's session route. Google sign-ins are verified already.
+     */
+    static final String TRIAL_PENDING = "trial-pending";
+
+    static Map<String, Object> newAccountFields(String uid, boolean emailVerified) {
         Map<String, Object> fields = new java.util.HashMap<>();
         fields.put("uid", uid);
-        fields.put("plan", "pro");
-        fields.put("planSource", "trial");
-        fields.put("passExpiresAt", trialEnd.toString());
-        fields.put("trialStartedAt", FieldValue.serverTimestamp());
-        fields.put("audioMinutesAllowance", TRIAL_AUDIO_MINUTES);
-        fields.put("credits", TRIAL_CREDITS);
-        fields.put("creditsUsed", 0);
+        if (emailVerified) {
+            fields.putAll(trialFields());
+        } else {
+            fields.put("plan", "free");
+            fields.put("planSource", TRIAL_PENDING);
+            fields.put("credits", FREE_TRIAL_CREDITS);
+            fields.put("creditsUsed", 0);
+            fields.put("creditsResetDate", Instant.now().plus(30, ChronoUnit.DAYS).toString());
+        }
         fields.put("purchasedCredits", 0);
-        fields.put("creditsResetDate", trialEnd.plus(1, ChronoUnit.DAYS).toString());
         fields.put("stripeCustomerId", null);
         fields.put("stripeSubscriptionId", null);
         fields.put("stripeSubscriptionStatus", null);
@@ -934,6 +1004,33 @@ public class FirestoreCreditsService {
         fields.put("createdAt", FieldValue.serverTimestamp());
         fields.put("lastLogin", FieldValue.serverTimestamp());
         return fields;
+    }
+
+    /**
+     * The 1 day Pro trial every new account starts on (owner, 2026-11-02, was 3 days), the same numbers as the website's
+     * productFacts TRIAL_*. PassExpiryService moves it to Free at passExpiresAt; the refill date sits a day later.
+     */
+    static Map<String, Object> trialFields() {
+        Instant trialEnd = Instant.now().plus(TRIAL_DAYS, ChronoUnit.DAYS);
+        Map<String, Object> fields = new java.util.HashMap<>();
+        fields.put("plan", "pro");
+        fields.put("planSource", "trial");
+        fields.put("passExpiresAt", trialEnd.toString());
+        fields.put("trialStartedAt", FieldValue.serverTimestamp());
+        fields.put("audioMinutesAllowance", TRIAL_AUDIO_MINUTES);
+        fields.put("credits", TRIAL_CREDITS);
+        fields.put("creditsUsed", 0);
+        fields.put("creditsResetDate", trialEnd.plus(1, ChronoUnit.DAYS).toString());
+        return fields;
+    }
+
+    /** Whether Firebase says this account's email is proved. A failed lookup counts as no; the next call asks again. */
+    private static boolean isEmailVerified(String uid) {
+        try {
+            return com.google.firebase.auth.FirebaseAuth.getInstance().getUser(uid).isEmailVerified();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**

@@ -2,6 +2,7 @@ package com.replysis.backend.security;
 
 import com.google.firebase.auth.FirebaseToken;
 import com.replysis.backend.service.AppSeenService;
+import com.replysis.backend.service.TrialDeviceGuard;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -27,12 +28,24 @@ public class IdentityResolverService {
     @Autowired(required = false)
     private AppSeenService appSeen;
 
+    @Autowired(required = false)
+    private TrialDeviceGuard trialDeviceGuard;
+
+    static boolean validDeviceId(String deviceId) {
+        if (deviceId == null) return false;
+        String d = deviceId.trim();
+        return !d.isEmpty() && d.length() <= MAX_DEVICE_ID_LENGTH && d.matches("[A-Za-z0-9\\-_.]+");
+    }
+
     public RequestIdentity resolve(String authHeader, String deviceIdHeader) {
         if (authHeader != null && authHeader.startsWith("Bearer ")) {
             try {
                 String token = authHeader.substring("Bearer ".length()).trim();
                 FirebaseToken decoded = firebaseAuthService.verify(token);
                 if (appSeen != null) appSeen.note("users", decoded.getUid(), AppInfo.current());
+                // One free trial per computer. Off the request thread; never part of this request's answer.
+                if (trialDeviceGuard != null && validDeviceId(deviceIdHeader))
+                    trialDeviceGuard.note(decoded.getUid(), deviceIdHeader.trim());
                 return new RequestIdentity(decoded.getUid(), null);
             } catch (Exception e) {
                 System.err.println("Token verification failed: " + e.getMessage());
@@ -42,7 +55,7 @@ public class IdentityResolverService {
         }
         if (deviceIdHeader != null && !deviceIdHeader.isBlank()) {
             String deviceId = deviceIdHeader.trim();
-            if (deviceId.length() > MAX_DEVICE_ID_LENGTH || !deviceId.matches("[A-Za-z0-9\\-_.]+")) {
+            if (!validDeviceId(deviceId)) {
                 System.err.println("Rejected malformed device ID");
                 return null;
             }
