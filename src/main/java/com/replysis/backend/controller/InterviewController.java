@@ -136,6 +136,22 @@ public class InterviewController {
     // minute. Groq, for comparison, allowed about three and a half.
     private static final String ANSWER_MODEL_CEREBRAS = "gpt-oss-120b";
 
+    // The owner, 2026-12-15: "still the answer is like textbook answer not human words to talk in interviews". Five prompt
+    // changes measured on gpt-oss-120b did not make it sound spoken; the same app prompts on qwen-3.8-27b (same Cerebras
+    // account) did, with first words at 0.20 s against 0.29 s and about 2.6 times the cost per answer. The owner chose to
+    // try it on their own account first ("Trial only for me"): the Windows trial copy sends "answerTrial": "spoken", and
+    // only the owner's signed-in account (ADMIN_EMAIL, verified) gets qwen. Everyone else, and the owner without the field,
+    // stays on gpt-oss-120b. The backup (Gemini) and every retry are unchanged.
+    static final String TRIAL_SPOKEN_MODEL = "qwen-3.8-27b";
+
+    /** The answer model for one request. The owner check runs only when the trial is asked for, so it costs nobody else. */
+    static String chooseAnswerModel(boolean answerOnCerebras, Object trialField,
+                                    java.util.function.BooleanSupplier isOwner) {
+        if (!answerOnCerebras) return ANSWER_MODEL_GEMINI;
+        boolean asked = trialField instanceof String s && s.equals("spoken");
+        return asked && isOwner.getAsBoolean() ? TRIAL_SPOKEN_MODEL : ANSWER_MODEL_CEREBRAS;
+    }
+
     // Token cap for the coding stage of a screen answer. gpt-oss bills its
     // reasoning against max_tokens, and a whole class plus the spoken part can
     // pass the answer path's 700 on a hard problem. A truncated class does not
@@ -392,7 +408,9 @@ public class InterviewController {
 
         String endpoint = answerOnCerebras ? CEREBRAS_ENDPOINT     : GEMINI_ENDPOINT;
         String apiKey   = answerOnCerebras ? cerebrasApiKey        : geminiApiKey;
-        String model    = answerOnCerebras ? ANSWER_MODEL_CEREBRAS : ANSWER_MODEL_GEMINI;
+        String model    = chooseAnswerModel(answerOnCerebras, payload.get("answerTrial"),
+                () -> identityResolver.isOwner(authHeader));
+        if (TRIAL_SPOKEN_MODEL.equals(model)) System.out.println("[TRIAL] owner's answer on " + model);
 
         if (apiKey == null || apiKey.isBlank()) {
             System.err.println("No answer provider configured: neither Cerebras nor Gemini has a key");
@@ -451,7 +469,7 @@ public class InterviewController {
                 com.replysis.backend.service.UsageEventService.Context.tracked(
                         com.replysis.backend.service.UsageEventService.ACTION_ANSWER,
                         answerOnCerebras ? "cerebras" : "gemini",
-                        answerOnCerebras ? ANSWER_MODEL_CEREBRAS : ANSWER_MODEL_GEMINI);
+                        model);
         // Prompt and completion tokens, filled in by the stream below.
         final long[] answerTokens = new long[3];   // prompt, completion, when the first words were sent
 
@@ -1657,6 +1675,12 @@ public class InterviewController {
         // Cerebras fails the whole request rather than being ignored.
         if (model.contains("gpt-oss")) {
             aiPayload.put("reasoning_effort", "low");
+        }
+        // qwen on Cerebras thinks before answering unless told not to, and the thinking is what a person waits through.
+        // Measured 2026-12-15 with exactly this body: HTTP 200 on 16 of 16, no reasoning chunks, usage reported, first
+        // words 0.13 to 0.39 s.
+        if (model.startsWith("qwen")) {
+            aiPayload.put("disable_reasoning", true);
         }
 
         String body = mapper.writeValueAsString(aiPayload);
