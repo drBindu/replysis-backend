@@ -37,25 +37,6 @@ public class IdentityResolverService {
         return !d.isEmpty() && d.length() <= MAX_DEVICE_ID_LENGTH && d.matches("[A-Za-z0-9\\-_.]+");
     }
 
-    @org.springframework.beans.factory.annotation.Value("${ADMIN_EMAIL:}")
-    private String adminEmail;
-
-    /**
-     * Whether the request is signed in as the owner: a verified token whose verified email is ADMIN_EMAIL, the same test
-     * AdminOnlyFilter and AlertsController use. With no ADMIN_EMAIL set nobody is the owner. It verifies the token a second
-     * time, so it is called only for something only the owner can ask for (the answer voice trial, 2026-12-15).
-     */
-    public boolean isOwner(String authHeader) {
-        if (adminEmail == null || adminEmail.isBlank() || authHeader == null || !authHeader.startsWith("Bearer ")) return false;
-        try {
-            FirebaseToken decoded = firebaseAuthService.verify(authHeader.substring("Bearer ".length()).trim());
-            return decoded.isEmailVerified() && decoded.getEmail() != null
-                    && adminEmail.trim().equalsIgnoreCase(decoded.getEmail());
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
     public RequestIdentity resolve(String authHeader, String deviceIdHeader) {
         if (authHeader != null && authHeader.startsWith("Bearer ")) {
             try {
